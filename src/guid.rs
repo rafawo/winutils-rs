@@ -138,15 +138,18 @@ impl FromStr for Guid {
 impl fmt::Display for Guid {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let d = &self.data4;
-        let text = format_args!(
+        if f.alternate() {
+            f.write_str("{")?;
+        }
+        write!(
+            f,
             "{:08x}-{:04x}-{:04x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
             self.data1, self.data2, self.data3, d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]
-        );
+        )?;
         if f.alternate() {
-            write!(f, "{{{text}}}")
-        } else {
-            write!(f, "{text}")
+            f.write_str("}")?;
         }
+        Ok(())
     }
 }
 
