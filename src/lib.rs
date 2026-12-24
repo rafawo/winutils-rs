@@ -1,4 +1,4 @@
-// Copyright (c) 2019 Rafael Alcaraz Mercado. All rights reserved.
+// Copyright (c) 2019-2026 Rafael Alcaraz Mercado. All rights reserved.
 // Licensed under the Apache License, Version 2.0
 // <LICENSE-APACHE or http://www.apache.org/licenses/LICENSE-2.0> or the MIT license
 // <LICENSE-MIT or http://opensource.org/licenses/MIT>, at your option.
@@ -6,52 +6,49 @@
 // except according to those terms.
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
-//! This project is a collection of Rust abstractions of random Windows API and definitions.
-//! This crate will slowly grow as time goes by.
-//! The main reason this crate exists is to have a common crate that
-//! [virtdisk-rs](https://github.com/rafawo/virtdisk-rs), [hcs-rs](https://github.com/rafawo/hcs-rs) and [vmsavedstatetodump-rs](https://github.com/rafawo/vmsavedstatetodump-rs)
-//! crates can use to share windows utilities and definitions.
+//! Safe, idiomatic building blocks for Windows code.
+//!
+//! The crate wraps the small pieces of Win32 that most Windows-specific Rust
+//! code ends up needing, so that callers don't write `unsafe` for them:
+//!
+//! - [`guid::Guid`]: a GUID that parses, prints and (with the `serde` feature)
+//!   serializes as the usual hyphenated string. Works on every platform.
+//! - [`wide`]: conversion to and from NUL-terminated UTF-16. Works on every
+//!   platform.
+//! - Windows only: [`handle`] (owned kernel handles), [`mem`] (memory that
+//!   frees itself with `LocalFree` or `CoTaskMemFree`), [`sync`] (events),
+//!   [`library`] (loading DLLs), [`security`] (privileges, tokens and security
+//!   descriptors) and [`com`] (COM initialization).
+//!
+//! Every fallible function returns [`winerror_rs::Result`], which keeps the
+//! exact `HRESULT` or Win32 error code. No `windows-sys` type appears in the
+//! public API.
+//!
+//! ```
+//! use winutils_rs::guid::Guid;
+//!
+//! let id: Guid = "{6F8B7E3A-0C1D-4B2A-9E5F-3A2B1C0D9E8F}".parse()?;
+//! assert_eq!(id.to_string(), "6f8b7e3a-0c1d-4b2a-9e5f-3a2b1c0d9e8f");
+//! # Ok::<(), winerror_rs::Error>(())
+//! ```
 
-pub mod diskformat;
-pub mod errorcodes;
-pub mod utilities;
+pub mod guid;
+pub mod wide;
 
-pub mod windefs {
-    //! Defines type aliases for Windows Definitions that comply to Rust naming conventions
+#[cfg(windows)]
+pub mod com;
+#[cfg(windows)]
+pub mod handle;
+#[cfg(windows)]
+pub mod library;
+#[cfg(windows)]
+pub mod mem;
+#[cfg(windows)]
+pub mod security;
+#[cfg(windows)]
+pub mod sync;
 
-    pub type Bool = winapi::shared::minwindef::BOOL;
-    pub type Boolean = winapi::shared::ntdef::BOOLEAN;
-    pub type Byte = winapi::shared::minwindef::BYTE;
-    pub type ULong = winapi::shared::minwindef::ULONG;
-    pub type UShort = winapi::shared::minwindef::USHORT;
-    pub type UInt = winapi::shared::minwindef::UINT;
-    pub type ULongPtr = winapi::shared::basetsd::ULONG_PTR;
-    pub type DWord = winapi::shared::minwindef::DWORD;
-    pub type DWordLong = winapi::shared::ntdef::DWORDLONG;
-    pub type LongLong = winapi::shared::ntdef::LONGLONG;
-    pub type LargeInteger = winapi::shared::ntdef::LARGE_INTEGER;
-    pub type Handle = winapi::shared::ntdef::HANDLE;
-    pub type PCWStr = winapi::shared::ntdef::PCWSTR;
-    pub type LPCWStr = winapi::shared::ntdef::LPCWSTR;
-    pub type PWStr = winapi::shared::ntdef::PWSTR;
-    pub type LPWStr = winapi::shared::ntdef::LPWSTR;
-    pub type UChar = winapi::shared::ntdef::UCHAR;
-    pub type Void = winapi::shared::ntdef::VOID;
-    pub type PVoid = winapi::shared::ntdef::PVOID;
-    pub type LPVoid = winapi::shared::minwindef::LPVOID;
-    pub type WChar = winapi::shared::ntdef::WCHAR;
-    pub type Word = winapi::shared::minwindef::WORD;
-    pub type HResult = winapi::shared::ntdef::HRESULT;
+#[cfg(windows)]
+mod sys;
 
-    pub type Guid = winapi::shared::guiddef::GUID;
-    pub type Acl = winapi::um::winnt::ACL;
-    pub type SecurityDescriptor = winapi::um::winnt::SECURITY_DESCRIPTOR;
-    pub type Overlapped = winapi::um::minwinbase::OVERLAPPED;
-
-    pub const GUID_NULL: Guid = Guid {
-        Data1: 0x00000000,
-        Data2: 0x0000,
-        Data3: 0x0000,
-        Data4: [0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
-    };
-}
+pub use winerror_rs::{Error, HResult, Result};
