@@ -62,21 +62,29 @@ impl Token {
     /// Returns `true` if the token is elevated (running as administrator with
     /// UAC consent, or UAC is off).
     pub fn is_elevated(&self) -> Result<bool> {
-        let buffer = self.information(TokenElevation)?;
-        if buffer.len() < size_of::<TOKEN_ELEVATION>() {
-            return Err(Error::new(codes::E_UNEXPECTED));
-        }
-        // SAFETY: the buffer holds a TOKEN_ELEVATION; read unaligned to be safe.
-        let elevation = unsafe { buffer.as_ptr().cast::<TOKEN_ELEVATION>().read_unaligned() };
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        // SAFETY: TokenElevation is a fixed-size class; the buffer is exactly
+        // one TOKEN_ELEVATION, as the call requires.
+        check(unsafe {
+            GetTokenInformation(
+                self.raw(),
+                TokenElevation,
+                (&raw mut elevation).cast(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        })?;
         Ok(elevation.TokenIsElevated != 0)
     }
 
     /// Returns the raw `GetTokenInformation` bytes for an information class
     /// (a `TOKEN_INFORMATION_CLASS` value such as `TokenUser`, 1).
     pub fn information(&self, class: i32) -> Result<Vec<u8>> {
-        // Variable-size classes report the size they need with
-        // ERROR_INSUFFICIENT_BUFFER; fixed-size ones answer a short buffer
-        // with ERROR_BAD_LENGTH and may not report a size. Grow until it fits.
+        // Variable-size classes answer a short buffer with
+        // ERROR_INSUFFICIENT_BUFFER; fixed-size ones answer any wrong length
+        // with ERROR_BAD_LENGTH. Both report the size they need, so retry with
+        // exactly that size (or double when no size comes back).
         let mut buffer = vec![0u8; 64];
         loop {
             let mut needed = 0u32;
@@ -101,8 +109,12 @@ impl Token {
             {
                 return Err(Error::from_win32(error));
             }
-            let grown = (needed as usize).max(buffer.len() * 2);
-            buffer.resize(grown.min(MAX_TOKEN_INFORMATION), 0);
+            let next = match needed as usize {
+                0 => buffer.len() * 2,
+                n if n == buffer.len() => return Err(Error::from_win32(error)),
+                n => n,
+            };
+            buffer.resize(next.min(MAX_TOKEN_INFORMATION), 0);
         }
     }
 
@@ -546,6 +558,8 @@ mod tests {
     fn token_queries() {
         let token = Token::current_process().unwrap();
         token.is_elevated().unwrap();
+        // TokenElevation (20) is a fixed-size class: 4 bytes.
+        assert_eq!(token.information(20).unwrap().len(), 4);
         // TokenUser (1) always returns at least a SID.
         assert!(token.information(1).unwrap().len() > 8);
     }
