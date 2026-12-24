@@ -13,7 +13,7 @@ use crate::mem::LocalMem;
 use crate::sys::check;
 use core::ffi::c_void;
 use windows_sys::Win32::Foundation::{
-    ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED, GetLastError, LUID,
+    ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED, GetLastError, LUID,
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
@@ -33,6 +33,9 @@ use winerror_rs::{Error, Result, codes};
 // ---------------------------------------------------------------------------
 // Tokens
 // ---------------------------------------------------------------------------
+
+/// The largest buffer [`Token::information`] will allocate.
+const MAX_TOKEN_INFORMATION: usize = 64 * 1024;
 
 /// An access token, closed on drop.
 #[derive(Debug)]
@@ -71,31 +74,36 @@ impl Token {
     /// Returns the raw `GetTokenInformation` bytes for an information class
     /// (a `TOKEN_INFORMATION_CLASS` value such as `TokenUser`, 1).
     pub fn information(&self, class: i32) -> Result<Vec<u8>> {
-        let mut needed = 0u32;
-        // SAFETY: a size query: null buffer of length 0.
-        let ok = unsafe {
-            GetTokenInformation(self.raw(), class, core::ptr::null_mut(), 0, &mut needed)
-        };
-        if ok == 0 {
+        // Variable-size classes report the size they need with
+        // ERROR_INSUFFICIENT_BUFFER; fixed-size ones answer a short buffer
+        // with ERROR_BAD_LENGTH and may not report a size. Grow until it fits.
+        let mut buffer = vec![0u8; 64];
+        loop {
+            let mut needed = 0u32;
+            // SAFETY: `buffer` is writable for its full length.
+            let ok = unsafe {
+                GetTokenInformation(
+                    self.raw(),
+                    class,
+                    buffer.as_mut_ptr().cast(),
+                    buffer.len() as u32,
+                    &mut needed,
+                )
+            };
+            if ok != 0 {
+                buffer.truncate(needed as usize);
+                return Ok(buffer);
+            }
             // SAFETY: plain thread-local state.
             let error = unsafe { GetLastError() };
-            if error != ERROR_INSUFFICIENT_BUFFER {
+            if (error != ERROR_INSUFFICIENT_BUFFER && error != ERROR_BAD_LENGTH)
+                || buffer.len() >= MAX_TOKEN_INFORMATION
+            {
                 return Err(Error::from_win32(error));
             }
+            let grown = (needed as usize).max(buffer.len() * 2);
+            buffer.resize(grown.min(MAX_TOKEN_INFORMATION), 0);
         }
-        let mut buffer = vec![0u8; needed as usize];
-        // SAFETY: `buffer` is writable for `needed` bytes.
-        check(unsafe {
-            GetTokenInformation(
-                self.raw(),
-                class,
-                buffer.as_mut_ptr().cast(),
-                needed,
-                &mut needed,
-            )
-        })?;
-        buffer.truncate(needed as usize);
-        Ok(buffer)
     }
 
     fn raw(&self) -> *mut c_void {
