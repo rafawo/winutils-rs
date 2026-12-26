@@ -12,10 +12,17 @@
 //! [virtdisk-rs](https://github.com/rafawo/virtdisk-rs), [hcs-rs](https://github.com/rafawo/hcs-rs) and [vmsavedstatetodump-rs](https://github.com/rafawo/vmsavedstatetodump-rs)
 //! crates can use to share windows utilities and definitions.
 
+
+// The crate itself still uses the items it deprecates for its users.
+#![allow(deprecated)]
 pub mod diskformat;
 pub mod errorcodes;
 pub mod utilities;
 
+#[deprecated(
+    since = "0.2.3",
+    note = "removed in winutils-rs 0.3; use your own windows-sys imports. See the README migration guide"
+)]
 pub mod windefs {
     //! Defines type aliases for Windows Definitions that comply to Rust naming conventions
 
