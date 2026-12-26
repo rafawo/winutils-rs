@@ -7,9 +7,11 @@
 // THE SOURCE CODE IS AVAILABLE UNDER THE ABOVE CHOSEN LICENSE "AS IS", WITH NO WARRANTIES.
 
 /// Type alias for a Windows Result
+#[deprecated(since = "0.2.3", note = "replaced by winerror_rs::Error and winerror_rs::Result in winutils-rs 0.3; see the README migration guide")]
 pub type WinResult<T> = Result<T, WinResultCode>;
 
 /// Enumeration of common error codes returned from Windows APIs
+#[deprecated(since = "0.2.3", note = "replaced by winerror_rs::Error and winerror_rs::Result in winutils-rs 0.3; see the README migration guide")]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, Hash)]
 pub enum WinResultCode {
@@ -3049,6 +3051,7 @@ pub enum WinResultCode {
 }
 
 /// Returns a `WinResultCode` that corresponds to the supplied DWORD error code value
+#[deprecated(since = "0.2.3", note = "replaced by winerror_rs::Error and winerror_rs::Result in winutils-rs 0.3; see the README migration guide")]
 pub fn error_code_to_winresult_code(error_code: crate::windefs::DWord) -> WinResultCode {
     match error_code {
         0 => WinResultCode::ErrorSuccess,
@@ -6088,6 +6091,7 @@ pub fn error_code_to_winresult_code(error_code: crate::windefs::DWord) -> WinRes
 }
 
 /// Returns the DWORD error code value that corresponds to the supplied `WinResultCode`
+#[deprecated(since = "0.2.3", note = "replaced by winerror_rs::Error and winerror_rs::Result in winutils-rs 0.3; see the README migration guide")]
 pub fn winresult_code_to_error_code(result_code: WinResultCode) -> crate::windefs::DWord {
     match result_code {
         WinResultCode::ErrorSuccess => 0,
