@@ -1,30 +1,48 @@
 [package]
 name = "winutils-rs"
-version = "0.2.2"
+version = "0.3.0"
 authors = ["rafawo <rafawo1@hotmail.com>"]
-license = "MIT"
-edition = "2018"
-description = "Rust wrappers of various Windows API and definitions."
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+description = "Safe, idiomatic building blocks for Windows code: owned handles, wide strings, GUIDs, events, privileges and security descriptors."
 repository = "https://github.com/rafawo/winutils-rs"
+documentation = "https://docs.rs/winutils-rs"
 readme = "README.md"
-keywords = ["windows", "winutils"]
+keywords = ["windows", "win32", "guid", "security", "handle"]
 categories = ["api-bindings", "os::windows-apis"]
+include = ["src/**", "tests/**", "README.md", "CHANGELOG.md", "LICENSE-MIT", "LICENSE-APACHE"]
+
+[package.metadata.docs.rs]
+default-target = "x86_64-pc-windows-msvc"
+targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
+all-features = true
+
+[features]
+## Serialize `Guid` as its lowercase hyphenated string.
+serde = ["dep:serde"]
 
 [dependencies]
-widestring = "0.4.0"
-winapi = { version = "0.3.6", features = [
-    "accctrl",
-    "aclapi",
-    "combaseapi",
-    "errhandlingapi",
-    "handleapi",
-    "ioapiset",
-    "rpc",
-    "rpcdce",
-    "sddl",
-    "securitybaseapi",
-    "synchapi",
-    "winbase",
-    "winerror",
-    "winioctl",
+winerror-rs = "0.1"
+serde = { version = "1", optional = true }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
 ] }
+
+[dev-dependencies]
+serde_json = "1"
+
+[lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+missing_docs = "warn"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "warn"
