@@ -8,7 +8,7 @@
 
 //! Loading DLLs and looking up their exports.
 
-use crate::sys::check;
+use crate::sys::{check, wide_argument};
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -48,7 +48,7 @@ impl Library {
     }
 
     fn load_with(name: &str, flags: u32) -> Result<Self> {
-        let wide = crate::wide::to_wide(name);
+        let wide = wide_argument(name)?;
         // SAFETY: `wide` is NUL-terminated and lives across the call.
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), core::ptr::null_mut(), flags) };
         if module.is_null() {

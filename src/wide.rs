@@ -18,6 +18,10 @@
 //! ```
 
 /// Encodes `text` as UTF-16 with a trailing NUL.
+///
+/// A NUL inside `text` is kept. A function that takes only a pointer ends the
+/// string there, so check texts that come from elsewhere, such as names and
+/// paths, before you pass them on.
 pub fn to_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(core::iter::once(0)).collect()
 }
@@ -62,7 +66,8 @@ pub unsafe fn from_wide_ptr_lossy(ptr: *const u16) -> String {
 }
 
 /// Encodes an OS string, such as a path, as UTF-16 with a trailing NUL.
-/// Unlike [`to_wide`] this keeps unpaired surrogates intact.
+/// Unlike [`to_wide`] this keeps unpaired surrogates intact. A NUL inside
+/// `text` is kept, as [`to_wide`] does.
 #[cfg(windows)]
 pub fn os_to_wide(text: &std::ffi::OsStr) -> Vec<u16> {
     use std::os::windows::ffi::OsStrExt;

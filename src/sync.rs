@@ -9,7 +9,7 @@
 //! Event objects.
 
 use crate::handle::{AsHandle, AsRawHandle, BorrowedHandle, OwnedHandle, from_raw_checked};
-use crate::sys::{check, timeout_ms};
+use crate::sys::{check, timeout_ms, wide_argument};
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
 use windows_sys::Win32::System::Threading::{
@@ -49,14 +49,15 @@ impl Event {
         Self::create(manual_reset, initially_set, None)
     }
 
-    /// Creates a named event, or opens it if it already exists.
+    /// Creates a named event, or opens it if it already exists. An event that
+    /// exists stays as it is, whatever the other arguments say.
     pub fn new_named(name: &str, manual_reset: bool, initially_set: bool) -> Result<Self> {
         Self::create(manual_reset, initially_set, Some(name))
     }
 
     /// Opens an existing named event with full access.
     pub fn open(name: &str) -> Result<Self> {
-        let name = crate::wide::to_wide(name);
+        let name = wide_argument(name)?;
         // SAFETY: `name` is NUL-terminated and lives across the call.
         let raw = unsafe { OpenEventW(EVENT_ALL_ACCESS, 0, name.as_ptr()) };
         // SAFETY: a fresh handle from OpenEventW, or a failure marker.
@@ -64,7 +65,7 @@ impl Event {
     }
 
     fn create(manual_reset: bool, initially_set: bool, name: Option<&str>) -> Result<Self> {
-        let name = name.map(crate::wide::to_wide);
+        let name = name.map(wide_argument).transpose()?;
         let name_ptr = name.as_ref().map_or(core::ptr::null(), |n| n.as_ptr());
         // SAFETY: null security attributes are allowed, and `name_ptr` is null
         // or a NUL-terminated string that lives across the call.
@@ -93,7 +94,7 @@ impl Event {
     }
 
     /// Waits until the event is signaled or `timeout` passes. `None` waits
-    /// forever; timeouts are rounded down to milliseconds.
+    /// forever; timeouts are rounded up to milliseconds.
     pub fn wait(&self, timeout: Option<Duration>) -> Result<Wait> {
         // SAFETY: the handle is a valid event for the life of `self`.
         match unsafe { WaitForSingleObject(self.0.as_raw_handle(), timeout_ms(timeout)) } {

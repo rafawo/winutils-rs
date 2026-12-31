@@ -8,7 +8,6 @@
 
 //! COM initialization for the current thread.
 
-use windows_sys::Win32::Foundation::S_FALSE;
 use windows_sys::Win32::System::Com::{
     COINIT_APARTMENTTHREADED, COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize,
 };
@@ -50,15 +49,12 @@ impl ComRuntime {
         };
         // SAFETY: the reserved pointer must be null.
         let hr = HResult(unsafe { CoInitializeEx(core::ptr::null(), mode as u32) });
-        // S_FALSE means COM was already initialized; it still needs a matching
-        // CoUninitialize.
-        if hr.is_ok() || hr.0 == S_FALSE {
-            Ok(ComRuntime {
-                _not_send: core::marker::PhantomData,
-            })
-        } else {
-            Err(hr.into())
-        }
+        // S_FALSE, which is a success too, means that COM was already
+        // initialized. It still needs a matching CoUninitialize.
+        hr.ok()?;
+        Ok(ComRuntime {
+            _not_send: core::marker::PhantomData,
+        })
     }
 }
 
