@@ -29,6 +29,7 @@ use windows_sys::Win32::Security::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES,
     TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY, TokenElevation,
 };
+use windows_sys::Win32::System::Memory::{LMEM_FIXED, LocalAlloc, LocalSize};
 use windows_sys::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetThreadToken,
 };
@@ -369,7 +370,8 @@ impl SecurityDescriptor {
     }
 
     /// Takes ownership of a self-relative descriptor from a function such as
-    /// `GetNamedSecurityInfoW`.
+    /// `GetNamedSecurityInfoW`. One whose parts overlap, or have gaps between
+    /// them, is an error, and is freed. Windows makes none like that.
     ///
     /// # Safety
     ///
@@ -395,6 +397,20 @@ impl SecurityDescriptor {
                 "the security descriptor isn't self-relative",
             ));
         }
+        // `len` is the sum of the parts' lengths, and a valid descriptor, such
+        // as a file server's, can still have parts that overlap, or gaps
+        // between them.
+        // SAFETY: the caller guarantees that it is from `LocalAlloc`.
+        let size = unsafe { LocalSize(descriptor) };
+        if size < len as usize
+            // SAFETY: there are `len` bytes, and the call stays inside of them.
+            || unsafe { RtlValidRelativeSecurityDescriptor(descriptor, len, 0) } == 0
+        {
+            return Err(Error::with_detail(
+                codes::E_INVALIDARG,
+                "the parts of the security descriptor overlap, or have gaps between them",
+            ));
+        }
         Ok(SecurityDescriptor { mem, len })
     }
 
@@ -403,20 +419,9 @@ impl SecurityDescriptor {
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         // Round-trip through SDDL would lose nothing, but copying keeps the
         // exact bytes, so copy into a LocalAlloc'd buffer instead.
-        use windows_sys::Win32::System::Memory::{LMEM_FIXED, LocalAlloc};
         let len = u32::try_from(bytes.len()).map_err(|_| Error::new(codes::E_INVALIDARG))?;
-        // SAFETY: a plain allocation, owned by `mem` below.
-        let raw = unsafe { LocalAlloc(LMEM_FIXED, bytes.len()) };
-        if raw.is_null() {
-            return Err(Error::from_last_error());
-        }
-        // SAFETY: `raw` is writable for `bytes.len()` bytes.
-        unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), raw.cast::<u8>(), bytes.len()) };
-        let sd = SecurityDescriptor {
-            // SAFETY: LocalAlloc'd and owned by nothing else.
-            mem: unsafe { LocalMem::from_raw(raw) },
-            len,
-        };
+        let mem = local_copy(bytes)?;
+        let sd = SecurityDescriptor { mem, len };
         // IsValidSecurityDescriptor wouldn't do: it follows the offsets in the
         // descriptor without knowing where the buffer ends.
         // SAFETY: the buffer is readable for `len` bytes, and the call stays
@@ -554,6 +559,19 @@ impl core::str::FromStr for SecurityDescriptor {
     fn from_str(sddl: &str) -> Result<Self> {
         SecurityDescriptor::from_sddl(sddl)
     }
+}
+
+/// Copies `bytes` to memory from `LocalAlloc`.
+fn local_copy(bytes: &[u8]) -> Result<LocalMem<c_void>> {
+    // SAFETY: a plain allocation, owned by the returned value.
+    let raw = unsafe { LocalAlloc(LMEM_FIXED, bytes.len()) };
+    if raw.is_null() {
+        return Err(Error::from_last_error());
+    }
+    // SAFETY: `raw` is writable for `bytes.len()` bytes.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), raw.cast::<u8>(), bytes.len()) };
+    // SAFETY: LocalAlloc'd and owned by nothing else.
+    Ok(unsafe { LocalMem::from_raw(raw) })
 }
 
 fn aligned(bytes: u32) -> Vec<u64> {
@@ -714,6 +732,36 @@ mod tests {
                     SecurityDescriptor::from_bytes(&bytes).is_err(),
                     "field {field}, offset {offset:#x}"
                 );
+            }
+        }
+    }
+
+    /// Windows takes them, but adds up the lengths of their parts.
+    #[test]
+    fn parts_that_overlap_are_refused() {
+        // The owner is `SY`, and so is the group.
+        let sid = [1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let [_, self_relative] = SE_SELF_RELATIVE.to_le_bytes();
+        for (group, valid) in [(20u8, false), (32, true), (36, false)] {
+            let mut bytes = vec![0; usize::from(group) + sid.len()];
+            bytes[0] = 1;
+            bytes[3] = self_relative;
+            bytes[4] = 20;
+            bytes[8] = group;
+            bytes[20..32].copy_from_slice(&sid);
+            bytes[usize::from(group)..].copy_from_slice(&sid);
+
+            let mem = local_copy(&bytes).unwrap();
+            // SAFETY: as long as `mem`, and nothing changes it.
+            assert_ne!(unsafe { IsValidSecurityDescriptor(mem.as_ptr()) }, 0);
+            // SAFETY: valid, and nothing else frees it.
+            let sd = unsafe { SecurityDescriptor::from_raw(mem.into_raw()) };
+            println!("{group}: {sd:?}");
+            assert_eq!(sd.is_ok(), valid, "{group}");
+            if let Ok(sd) = sd {
+                assert_eq!(sd.to_sddl().unwrap(), "O:SYG:SY");
+                assert_eq!(sd.as_bytes(), bytes);
+                assert_eq!(sd.clone().as_bytes(), bytes);
             }
         }
     }
