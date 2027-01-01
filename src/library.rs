@@ -8,10 +8,14 @@
 
 //! Loading DLLs and looking up their exports.
 
-use crate::sys::{check, wide_argument};
+use crate::sys::check;
+use crate::wide;
+use std::ffi::OsStr;
+use std::path::Path;
 use windows_sys::Win32::Foundation::{FreeLibrary, HMODULE};
 use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    GetProcAddress, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+    LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use winerror_rs::{Error, Result, codes};
 
@@ -36,23 +40,49 @@ unsafe impl Send for Library {}
 unsafe impl Sync for Library {}
 
 impl Library {
-    /// Loads a DLL by name or path with the default search order.
-    pub fn load(name: &str) -> Result<Self> {
-        Self::load_with(name, 0)
+    /// Loads a DLL by name or path.
+    ///
+    /// Windows looks for a name in its usual places, such as the program's
+    /// folder and `PATH`. With an absolute path, it finds other DLLs that this
+    /// one needs in the same folder, the program's folder and System32.
+    ///
+    /// # Safety
+    ///
+    /// The DLL runs code of its own when it's loaded, and again when the last
+    /// `Library` of it is dropped. Both must be sound. Nothing may use the DLL
+    /// any more when it is dropped, not even a thread that the DLL started.
+    pub unsafe fn load(name: impl AsRef<OsStr>) -> Result<Self> {
+        let name = name.as_ref();
+        let flags = match Path::new(name).is_absolute() {
+            true => LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS,
+            false => 0,
+        };
+        Self::load_with(name, flags)
     }
 
-    /// Loads a DLL from the System32 folder only, which avoids picking up a
-    /// planted copy from the current or application folder.
+    /// Loads one of Windows' own DLLs by its name. It only looks in the
+    /// System32 folder, which avoids picking up a planted copy from the
+    /// current or the program's folder.
     pub fn load_system(name: &str) -> Result<Self> {
-        Self::load_with(name, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        // Windows would load a path from where it leads.
+        if name.contains(['\\', '/', ':']) {
+            return Err(Error::with_detail(
+                codes::E_INVALIDARG,
+                format!("{name:?} isn't the name of a DLL"),
+            ));
+        }
+        Self::load_with(name.as_ref(), LOAD_LIBRARY_SEARCH_SYSTEM32)
     }
 
-    fn load_with(name: &str, flags: u32) -> Result<Self> {
-        let wide = wide_argument(name)?;
-        // SAFETY: `wide` is NUL-terminated and lives across the call.
+    fn load_with(name: &OsStr, flags: u32) -> Result<Self> {
+        let wide = wide::argument(name)?;
+        // SAFETY: `wide` is NUL-terminated and lives across the call. That the
+        // DLL's own code is sound is up to the caller of `load`, and to
+        // Windows for its own DLLs.
         let module = unsafe { LoadLibraryExW(wide.as_ptr(), core::ptr::null_mut(), flags) };
         if module.is_null() {
-            Err(Error::from_last_error().set_detail(format!("loading {name}")))
+            Err(Error::from_last_error()
+                .context(format_args!("loading {}", Path::new(name).display())))
         } else {
             Ok(Library(module))
         }
@@ -80,7 +110,7 @@ impl Library {
             // SAFETY: `F` is a function pointer of the same size (checked
             // above) and the caller guarantees the signature matches.
             Some(f) => Ok(unsafe { core::mem::transmute_copy::<_, F>(&f) }),
-            None => Err(Error::from_last_error().set_detail(format!("looking up {name}"))),
+            None => Err(Error::from_last_error().context(format_args!("looking up {name}"))),
         }
     }
 }
@@ -95,28 +125,48 @@ impl Drop for Library {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Foundation::{ERROR_MOD_NOT_FOUND, ERROR_PROC_NOT_FOUND};
-    use winerror_rs::HResult;
+    use std::path::PathBuf;
+
+    fn system32() -> PathBuf {
+        PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32")
+    }
 
     #[test]
     fn calls_an_export() {
-        let lib = Library::load("kernel32.dll").unwrap();
-        // SAFETY: GetCurrentProcessId takes nothing and returns a u32.
-        let f: unsafe extern "system" fn() -> u32 =
-            unsafe { lib.symbol("GetCurrentProcessId") }.unwrap();
-        // SAFETY: matches the export; `lib` outlives the call.
-        assert_eq!(unsafe { f() }, std::process::id());
+        let path = system32().join("kernel32.dll");
+        for name in ["kernel32.dll".as_ref(), path.as_os_str()] {
+            // SAFETY: every program has this DLL loaded, until it ends.
+            let lib = unsafe { Library::load(name) }.unwrap();
+            // SAFETY: GetCurrentProcessId takes nothing and returns a u32.
+            let f: unsafe extern "system" fn() -> u32 =
+                unsafe { lib.symbol("GetCurrentProcessId") }.unwrap();
+            // SAFETY: matches the export; `lib` outlives the call.
+            assert_eq!(unsafe { f() }, std::process::id());
+        }
     }
 
     #[test]
     fn reports_missing_modules_and_symbols() {
         let err = Library::load_system("winutils-rs-no-such.dll").unwrap_err();
-        assert_eq!(err.code(), HResult::from_win32(ERROR_MOD_NOT_FOUND));
+        assert_eq!(err.code(), codes::ERROR_MOD_NOT_FOUND);
         assert!(err.detail().unwrap().contains("winutils-rs-no-such.dll"));
+        let path = system32().join("winutils-rs-no-such.dll");
+        // SAFETY: there is no such DLL whose code could run.
+        let err = unsafe { Library::load(path) }.unwrap_err();
+        assert_eq!(err.code(), codes::ERROR_MOD_NOT_FOUND);
 
         let lib = Library::load_system("kernel32.dll").unwrap();
         // SAFETY: the lookup fails, so nothing is ever called.
         let err = unsafe { lib.symbol::<unsafe extern "system" fn()>("NoSuchExport") }.unwrap_err();
-        assert_eq!(err.code(), HResult::from_win32(ERROR_PROC_NOT_FOUND));
+        assert_eq!(err.code(), codes::ERROR_PROC_NOT_FOUND);
+    }
+
+    #[test]
+    fn system_dlls_are_only_looked_for_by_name() {
+        let path = system32().join("kernel32.dll");
+        for name in [path.to_str().unwrap(), r".\kernel32.dll", "C:kernel32.dll"] {
+            let err = Library::load_system(name).unwrap_err();
+            assert_eq!(err.code(), codes::E_INVALIDARG, "{name}");
+        }
     }
 }

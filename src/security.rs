@@ -10,37 +10,38 @@
 
 use crate::handle::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use crate::mem::LocalMem;
-use crate::sys::{check, wide_argument};
+use crate::sys::check;
+use crate::wide;
 use core::ffi::c_void;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use windows_sys::Wdk::System::SystemServices::RtlValidRelativeSecurityDescriptor;
-use windows_sys::Win32::Foundation::{
-    ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED, GetLastError, LUID,
-};
+use windows_sys::Win32::Foundation::{ERROR_NOT_ALL_ASSIGNED, GetLastError, LUID};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSecurityDescriptorToStringSecurityDescriptorW,
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
 use windows_sys::Win32::Security::{
     ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
-    GetSecurityDescriptorDacl, GetSecurityDescriptorLength, GetTokenInformation,
-    LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, MakeAbsoluteSD,
-    OWNER_SECURITY_INFORMATION, SACL_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED,
-    TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES,
-    TOKEN_QUERY, TokenElevation,
+    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorLength,
+    GetTokenInformation, ImpersonateSelf, LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES,
+    LookupPrivilegeValueW, MakeAbsoluteSD, OWNER_SECURITY_INFORMATION, SACL_SECURITY_INFORMATION,
+    SE_PRIVILEGE_ENABLED, SE_SELF_RELATIVE, SecurityImpersonation, TOKEN_ACCESS_MASK,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_IMPERSONATE, TOKEN_PRIVILEGES,
+    TOKEN_PRIVILEGES_ATTRIBUTES, TOKEN_QUERY, TokenElevation,
 };
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken, SetThreadToken,
+};
 use winerror_rs::{Error, Result, codes};
 
 // ---------------------------------------------------------------------------
 // Tokens
 // ---------------------------------------------------------------------------
 
-/// The largest buffer [`Token::information`] will allocate. The groups of a
-/// token alone can take more than 64 KiB.
-const MAX_TOKEN_INFORMATION: usize = 1024 * 1024;
-
 /// An access token, closed on drop.
+///
+/// A token from elsewhere, such as `LogonUserW`, becomes one with
+/// [`Token::from`].
 #[derive(Debug)]
 pub struct Token(OwnedHandle);
 
@@ -62,6 +63,21 @@ impl Token {
         Ok(Token(unsafe { OwnedHandle::from_raw_handle(raw) }))
     }
 
+    /// Opens the token of the current thread. It only has one if it
+    /// impersonates someone.
+    fn current_thread(access: TOKEN_ACCESS_MASK) -> Result<Option<Self>> {
+        let mut raw = core::ptr::null_mut();
+        // SAFETY: the pseudo-handle names this thread; `raw` receives a new
+        // handle on success. The process's own rights are what counts for
+        // opening it, not those of whom the thread impersonates.
+        match check(unsafe { OpenThreadToken(GetCurrentThread(), access, 1, &mut raw) }) {
+            // SAFETY: a fresh token handle that nothing else owns.
+            Ok(()) => Ok(Some(Token(unsafe { OwnedHandle::from_raw_handle(raw) }))),
+            Err(error) if error.code() == codes::ERROR_NO_TOKEN => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Returns `true` if the token is elevated (running as administrator with
     /// UAC consent, or UAC is off).
     pub fn is_elevated(&self) -> Result<bool> {
@@ -81,50 +97,6 @@ impl Token {
         Ok(elevation.TokenIsElevated != 0)
     }
 
-    /// Returns the raw `GetTokenInformation` bytes for an information class
-    /// (a `TOKEN_INFORMATION_CLASS` value such as `TokenUser`, 1).
-    ///
-    /// The pointers in structures such as `TOKEN_USER` lead into the returned
-    /// buffer itself. They're wrong in a copy of it, and once it was made
-    /// longer or dropped.
-    pub fn information(&self, class: i32) -> Result<Vec<u8>> {
-        // Variable-size classes answer a short buffer with
-        // ERROR_INSUFFICIENT_BUFFER; fixed-size ones answer any wrong length
-        // with ERROR_BAD_LENGTH. Both report the size they need, so retry with
-        // exactly that size (or double when no size comes back).
-        let mut buffer = vec![0u8; 64];
-        loop {
-            let mut needed = 0u32;
-            // SAFETY: `buffer` is writable for its full length.
-            let ok = unsafe {
-                GetTokenInformation(
-                    self.raw(),
-                    class,
-                    buffer.as_mut_ptr().cast(),
-                    buffer.len() as u32,
-                    &mut needed,
-                )
-            };
-            if ok != 0 {
-                buffer.truncate(needed as usize);
-                return Ok(buffer);
-            }
-            // SAFETY: plain thread-local state.
-            let error = unsafe { GetLastError() };
-            if (error != ERROR_INSUFFICIENT_BUFFER && error != ERROR_BAD_LENGTH)
-                || buffer.len() >= MAX_TOKEN_INFORMATION
-            {
-                return Err(Error::from_win32(error));
-            }
-            let next = match needed as usize {
-                0 => buffer.len() * 2,
-                n if n == buffer.len() => return Err(Error::from_win32(error)),
-                n => n,
-            };
-            buffer.resize(next.min(MAX_TOKEN_INFORMATION), 0);
-        }
-    }
-
     fn raw(&self) -> *mut c_void {
         self.0.as_raw_handle()
     }
@@ -136,6 +108,18 @@ impl AsHandle for Token {
     }
 }
 
+impl From<OwnedHandle> for Token {
+    fn from(handle: OwnedHandle) -> Self {
+        Token(handle)
+    }
+}
+
+impl From<Token> for OwnedHandle {
+    fn from(token: Token) -> Self {
+        token.0
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Privileges
 // ---------------------------------------------------------------------------
@@ -144,8 +128,9 @@ impl AsHandle for Token {
 /// then puts it back the way it was.
 ///
 /// The process has one state for each privilege, which all of its threads
-/// share. Guards for the same privilege can overlap: the last one that is
-/// dropped puts the privilege back.
+/// share, apart from those that impersonate someone. [`with_privileges`] gives
+/// privileges to one thread only. Guards for the same privilege can overlap:
+/// the last one that is dropped puts the privilege back.
 ///
 /// ```
 /// use winutils_rs::security::Privilege;
@@ -155,6 +140,7 @@ impl AsHandle for Token {
 /// # Ok::<(), winerror_rs::Error>(())
 /// ```
 #[derive(Debug)]
+#[must_use = "the privilege is only enabled until this is dropped"]
 pub struct Privilege {
     name: String,
     id: u64,
@@ -172,7 +158,7 @@ impl Privilege {
         let id = privilege_id(luid);
         let mut held = held();
         let previous = adjust_privilege(&token, luid, SE_PRIVILEGE_ENABLED)
-            .map_err(|e| e.set_detail(format!("enabling {name}")))?;
+            .map_err(|e| e.context(format_args!("enabling {name}")))?;
         match held.iter_mut().find(|held| held.id == id) {
             Some(held) => {
                 held.guards += 1;
@@ -210,6 +196,56 @@ impl Drop for Privilege {
         if let Some(previous) = held.swap_remove(index).previous {
             let _ = adjust_privilege(&self.token, previous.Luid, previous.Attributes);
         }
+    }
+}
+
+/// Runs `f` with privileges that only the current thread has, and only until
+/// `f` returns.
+///
+/// The thread gets a copy of the process's token, in which they're enabled. So
+/// meanwhile it acts as the process does, even if it impersonated someone else
+/// before. Threads that `f` starts don't have the privileges.
+///
+/// Fails with `ERROR_NOT_ALL_ASSIGNED`, without running `f`, if the process's
+/// token doesn't hold one of them, which usually means that the process isn't
+/// elevated.
+///
+/// ```
+/// use winutils_rs::security::with_privileges;
+///
+/// // Every token holds SeChangeNotifyPrivilege, so this always works.
+/// let windows = with_privileges(&["SeChangeNotifyPrivilege"], || {
+///     Ok(std::fs::metadata(r"C:\")?)
+/// })?;
+/// assert!(windows.is_dir());
+/// # Ok::<(), winerror_rs::Error>(())
+/// ```
+pub fn with_privileges<T>(names: &[&str], f: impl FnOnce() -> Result<T>) -> Result<T> {
+    let before = Token::current_thread(TOKEN_IMPERSONATE)?;
+    // SAFETY: no pointers; it gives this thread an impersonation token.
+    check(unsafe { ImpersonateSelf(SecurityImpersonation) })?;
+    let _restore = RestoreThreadToken(before);
+    let token = Token::current_thread(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?
+        .ok_or(Error::new(codes::ERROR_NO_TOKEN))?;
+    for name in names {
+        adjust_privilege(&token, lookup_privilege(name)?, SE_PRIVILEGE_ENABLED)
+            .map_err(|error| error.context(format_args!("enabling {name}")))?;
+    }
+    f()
+}
+
+/// Gives this thread the token back that it had, if any.
+struct RestoreThreadToken(Option<Token>);
+
+impl Drop for RestoreThreadToken {
+    fn drop(&mut self) {
+        let before = self.0.as_ref().map_or(core::ptr::null_mut(), Token::raw);
+        // SAFETY: a null thread is this one. The token is open, or null for
+        // none.
+        let restored = unsafe { SetThreadToken(core::ptr::null(), before) };
+        // The thread must not go on with rights that its caller doesn't
+        // expect.
+        assert!(restored != 0, "the thread can't get its own token back");
     }
 }
 
@@ -274,7 +310,7 @@ fn privilege_id(luid: LUID) -> u64 {
 }
 
 fn lookup_privilege(name: &str) -> Result<LUID> {
-    let wide = wide_argument(name)?;
+    let wide = wide::argument(name)?;
     let mut luid = LUID {
         LowPart: 0,
         HighPart: 0,
@@ -282,7 +318,7 @@ fn lookup_privilege(name: &str) -> Result<LUID> {
     // SAFETY: a null system name means the local machine; `wide` is
     // NUL-terminated.
     check(unsafe { LookupPrivilegeValueW(core::ptr::null(), wide.as_ptr(), &mut luid) })
-        .map_err(|e| e.set_detail(format!("looking up {name}")))?;
+        .map_err(|e| e.context(format_args!("looking up {name}")))?;
     Ok(luid)
 }
 
@@ -293,11 +329,11 @@ fn lookup_privilege(name: &str) -> Result<LUID> {
 /// A self-relative security descriptor, freed on drop.
 ///
 /// ```
-/// use winutils_rs::security::SecurityDescriptor;
+/// use winutils_rs::security::{Dacl, SecurityDescriptor};
 ///
 /// let sd = SecurityDescriptor::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)")?;
 /// assert_eq!(sd.to_sddl()?, "D:P(A;;GA;;;SY)(A;;GA;;;BA)");
-/// assert_eq!(sd.dacl()?.unwrap().ace_count(), 2);
+/// assert!(matches!(sd.dacl()?, Dacl::List(acl) if acl.ace_count() == 2));
 /// # Ok::<(), winerror_rs::Error>(())
 /// ```
 #[derive(Debug)]
@@ -312,7 +348,7 @@ unsafe impl Sync for SecurityDescriptor {}
 impl SecurityDescriptor {
     /// Parses a descriptor in Security Descriptor Definition Language.
     pub fn from_sddl(sddl: &str) -> Result<Self> {
-        let wide = wide_argument(sddl)?;
+        let wide = wide::argument(sddl)?;
         let mut mem = LocalMem::<c_void>::null();
         let mut len = 0u32;
         // SAFETY: `wide` is NUL-terminated; the function writes a LocalAlloc'd
@@ -325,7 +361,37 @@ impl SecurityDescriptor {
                 &mut len,
             )
         })
-        .map_err(|e| e.set_detail(format!("parsing SDDL {sddl:?}")))?;
+        .map_err(|e| e.context(format_args!("parsing SDDL {sddl:?}")))?;
+        Ok(SecurityDescriptor { mem, len })
+    }
+
+    /// Takes ownership of a self-relative descriptor from a function such as
+    /// `GetNamedSecurityInfoW`.
+    ///
+    /// # Safety
+    ///
+    /// `descriptor` must be null or a valid descriptor that `LocalFree` frees,
+    /// and that nothing else owns.
+    pub unsafe fn from_raw(descriptor: *mut c_void) -> Result<Self> {
+        if descriptor.is_null() {
+            return Err(Error::new(codes::E_POINTER));
+        }
+        // SAFETY: the caller guarantees both.
+        let (mem, len) = unsafe {
+            (
+                LocalMem::from_raw(descriptor),
+                GetSecurityDescriptorLength(descriptor),
+            )
+        };
+        let (mut control, mut revision) = (0, 0);
+        // SAFETY: valid descriptor; the outputs are plain locals.
+        check(unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) })?;
+        if control & SE_SELF_RELATIVE == 0 {
+            return Err(Error::with_detail(
+                codes::E_INVALIDARG,
+                "the security descriptor isn't self-relative",
+            ));
+        }
         Ok(SecurityDescriptor { mem, len })
     }
 
@@ -402,9 +468,8 @@ impl SecurityDescriptor {
         self.mem.as_ptr()
     }
 
-    /// The discretionary ACL, if the descriptor has one. `None` means no DACL,
-    /// which grants everyone full access; an empty DACL denies everyone.
-    pub fn dacl(&self) -> Result<Option<Acl<'_>>> {
+    /// The discretionary ACL, which says who gets access.
+    pub fn dacl(&self) -> Result<Dacl<'_>> {
         let mut present = 0;
         let mut defaulted = 0;
         let mut acl: *mut ACL = core::ptr::null_mut();
@@ -412,10 +477,14 @@ impl SecurityDescriptor {
         check(unsafe {
             GetSecurityDescriptorDacl(self.as_ptr(), &mut present, &mut acl, &mut defaulted)
         })?;
-        Ok((present != 0 && !acl.is_null()).then_some(Acl {
-            ptr: acl,
-            _sd: core::marker::PhantomData,
-        }))
+        Ok(match (present != 0, acl.is_null()) {
+            (false, _) => Dacl::Absent,
+            (true, true) => Dacl::Null,
+            (true, false) => Dacl::List(Acl {
+                ptr: acl,
+                _sd: core::marker::PhantomData,
+            }),
+        })
     }
 
     /// Converts to absolute form, which some APIs (for example
@@ -508,6 +577,20 @@ impl AbsoluteSecurityDescriptor {
     }
 }
 
+/// The discretionary access control list of a [`SecurityDescriptor`].
+#[derive(Debug, Clone, Copy)]
+pub enum Dacl<'a> {
+    /// There is none. An object that is created with the descriptor gets the
+    /// default one, or inherits one.
+    Absent,
+    /// There is a null one, `D:NO_ACCESS_CONTROL` in SDDL. Everyone gets full
+    /// access.
+    Null,
+    /// The list. Who isn't in it gets no access, so an empty one denies
+    /// everyone.
+    List(Acl<'a>),
+}
+
 /// A borrowed access control list inside a [`SecurityDescriptor`].
 #[derive(Debug, Clone, Copy)]
 pub struct Acl<'a> {
@@ -538,7 +621,10 @@ impl Acl<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Security::{IsValidSecurityDescriptor, TokenPrivileges};
+    use windows_sys::Win32::Security::{
+        IsValidSecurityDescriptor, TOKEN_INFORMATION_CLASS, TOKEN_STATISTICS, TokenPrivileges,
+        TokenStatistics,
+    };
 
     const SDDL: &str = "O:BAG:SYD:P(A;;GA;;;SY)(A;;GR;;;WD)";
 
@@ -546,7 +632,9 @@ mod tests {
     fn sddl_round_trips() {
         let sd = SecurityDescriptor::from_sddl(SDDL).unwrap();
         assert_eq!(sd.to_sddl().unwrap(), SDDL);
-        let dacl = sd.dacl().unwrap().unwrap();
+        let Dacl::List(dacl) = sd.dacl().unwrap() else {
+            panic!("no list");
+        };
         assert_eq!(dacl.ace_count(), 2);
         assert!(dacl.size() > 8);
     }
@@ -559,16 +647,13 @@ mod tests {
     }
 
     #[test]
-    fn no_dacl_versus_empty_dacl() {
-        assert!(
-            SecurityDescriptor::from_sddl("O:BA")
-                .unwrap()
-                .dacl()
-                .unwrap()
-                .is_none()
-        );
-        let empty = SecurityDescriptor::from_sddl("D:P").unwrap();
-        assert_eq!(empty.dacl().unwrap().unwrap().ace_count(), 0);
+    fn no_null_and_empty_dacls_differ() {
+        let parse = |sddl| SecurityDescriptor::from_sddl(sddl).unwrap();
+        assert!(matches!(parse("O:BA").dacl().unwrap(), Dacl::Absent));
+        let null = parse("D:NO_ACCESS_CONTROL");
+        assert!(matches!(null.dacl().unwrap(), Dacl::Null));
+        let empty = parse("D:P");
+        assert!(matches!(empty.dacl().unwrap(), Dacl::List(acl) if acl.ace_count() == 0));
     }
 
     #[test]
@@ -579,6 +664,37 @@ mod tests {
         assert_eq!(sd.clone().to_sddl().unwrap(), SDDL);
         assert!(SecurityDescriptor::from_bytes(&[]).is_err());
         assert!(SecurityDescriptor::from_bytes(&[0u8; 4]).is_err());
+    }
+
+    #[test]
+    fn takes_over_what_windows_allocated() {
+        use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+        let path = wide::argument(std::env::temp_dir()).unwrap();
+        let mut raw = core::ptr::null_mut();
+        let none: *mut c_void = core::ptr::null_mut();
+        // SAFETY: `path` is NUL-terminated, `raw` receives a descriptor, and
+        // the pointers into it aren't asked for.
+        let sd = unsafe {
+            let result = GetNamedSecurityInfoW(
+                path.as_ptr(),
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                none.cast(),
+                none.cast(),
+                none.cast(),
+                none.cast(),
+                &mut raw,
+            );
+            assert_eq!(result, 0);
+            SecurityDescriptor::from_raw(raw)
+        }
+        .unwrap();
+        assert!(sd.to_sddl().unwrap().starts_with("O:"));
+        assert_eq!(sd.clone().as_bytes(), sd.as_bytes());
+
+        // SAFETY: null is refused.
+        let error = unsafe { SecurityDescriptor::from_raw(none) }.unwrap_err();
+        assert_eq!(error.code(), codes::E_POINTER);
     }
 
     #[test]
@@ -616,13 +732,33 @@ mod tests {
         assert!(err.detail().unwrap().contains("SeNoSuchPrivilege"));
     }
 
+    /// What `GetTokenInformation` writes for a class, if it's at most 4 KiB.
+    fn information(token: &Token, class: TOKEN_INFORMATION_CLASS) -> Vec<u8> {
+        let mut bytes = vec![0u8; 4096];
+        let mut length = 0u32;
+        // SAFETY: `bytes` is writable for its full length.
+        check(unsafe {
+            GetTokenInformation(
+                token.raw(),
+                class,
+                bytes.as_mut_ptr().cast(),
+                bytes.len() as u32,
+                &mut length,
+            )
+        })
+        .unwrap();
+        bytes.truncate(length as usize);
+        bytes
+    }
+
     /// Whether the process's token has the privilege enabled now.
     fn is_enabled(name: &str) -> bool {
+        is_enabled_in(&Token::current_process().unwrap(), name)
+    }
+
+    fn is_enabled_in(token: &Token, name: &str) -> bool {
         let luid = lookup_privilege(name).unwrap();
-        let bytes = Token::current_process()
-            .unwrap()
-            .information(TokenPrivileges)
-            .unwrap();
+        let bytes = information(token, TokenPrivileges);
         // A count, then a LUID and the attributes for each privilege.
         let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
         (0..number(0) as usize)
@@ -654,13 +790,73 @@ mod tests {
         assert!(is_enabled(NAME));
     }
 
+    /// Tells the thread's token from others. `None` if it has none.
+    fn thread_token_id() -> Option<(u32, i32)> {
+        let token = Token::current_thread(TOKEN_QUERY).unwrap()?;
+        let mut statistics = TOKEN_STATISTICS::default();
+        let mut length = 0u32;
+        // SAFETY: TokenStatistics is a fixed-size class; the buffer is exactly
+        // one TOKEN_STATISTICS.
+        check(unsafe {
+            GetTokenInformation(
+                token.raw(),
+                TokenStatistics,
+                (&raw mut statistics).cast(),
+                size_of::<TOKEN_STATISTICS>() as u32,
+                &mut length,
+            )
+        })
+        .unwrap();
+        Some((statistics.TokenId.LowPart, statistics.TokenId.HighPart))
+    }
+
     #[test]
-    fn token_queries() {
+    fn privileges_of_a_thread_stay_in_it() {
+        // Every user's token holds this one, and no other test uses it.
+        const NAME: &str = "SeUndockPrivilege";
         let token = Token::current_process().unwrap();
-        token.is_elevated().unwrap();
-        // TokenElevation (20) is a fixed-size class: 4 bytes.
-        assert_eq!(token.information(20).unwrap().len(), 4);
-        // TokenUser (1) always returns at least a SID.
-        assert!(token.information(1).unwrap().len() > 8);
+        adjust_privilege(&token, lookup_privilege(NAME).unwrap(), 0).unwrap();
+        let value = with_privileges(&[NAME], || {
+            let thread = Token::current_thread(TOKEN_QUERY)?.unwrap();
+            assert!(is_enabled_in(&thread, NAME));
+            assert!(!is_enabled(NAME), "the whole process has it");
+            Ok(7)
+        });
+        assert_eq!(value.unwrap(), 7);
+        assert!(!is_enabled(NAME));
+    }
+
+    #[test]
+    fn a_thread_gets_its_own_token_back() {
+        assert_eq!(thread_token_id(), None);
+        with_privileges(&[], || {
+            let outer = thread_token_id();
+            assert_ne!(outer, None);
+            with_privileges(&[], || {
+                assert_ne!(thread_token_id(), None);
+                assert_ne!(thread_token_id(), outer);
+                Ok(())
+            })?;
+            let panic = std::panic::catch_unwind(|| {
+                with_privileges(&[], || -> Result<()> { panic!("from the closure") })
+            });
+            assert!(panic.is_err());
+            assert_eq!(thread_token_id(), outer);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(thread_token_id(), None);
+
+        let error = with_privileges::<()>(&["SeNoSuchPrivilege"], || unreachable!()).unwrap_err();
+        assert!(error.detail().unwrap().contains("SeNoSuchPrivilege"));
+        assert_eq!(thread_token_id(), None);
+    }
+
+    #[test]
+    fn tokens_convert_to_handles_and_back() {
+        let token = Token::current_process().unwrap();
+        let elevated = token.is_elevated().unwrap();
+        let token = Token::from(OwnedHandle::from(token));
+        assert_eq!(token.is_elevated().unwrap(), elevated);
     }
 }

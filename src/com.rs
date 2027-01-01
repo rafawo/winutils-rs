@@ -28,13 +28,20 @@ pub enum Apartment {
 /// is fine as long as they use the same apartment. Joining a different
 /// apartment than the thread already has fails with `RPC_E_CHANGED_MODE`.
 ///
+/// Variables are dropped in the reverse order of their declaration, and the
+/// fields of a struct in the order that they are written in. So declare the
+/// guard before the COM objects, but as the last field of a struct that has
+/// some.
+///
 /// ```
 /// use winutils_rs::com::{Apartment, ComRuntime};
 ///
-/// let _com = ComRuntime::new(Apartment::MultiThreaded)?;
+/// // SAFETY: the guard is declared first, so it's dropped after every object.
+/// let _com = unsafe { ComRuntime::new(Apartment::MultiThreaded) }?;
 /// # Ok::<(), winerror_rs::Error>(())
 /// ```
 #[derive(Debug)]
+#[must_use = "COM is only initialized until this is dropped"]
 pub struct ComRuntime {
     // COM initialization is per thread, so the guard must stay on its thread.
     _not_send: core::marker::PhantomData<*const ()>,
@@ -42,7 +49,13 @@ pub struct ComRuntime {
 
 impl ComRuntime {
     /// Initializes COM on this thread in the given apartment.
-    pub fn new(apartment: Apartment) -> Result<Self> {
+    ///
+    /// # Safety
+    ///
+    /// Every COM object that the thread got while the guard lives must be
+    /// released before the guard is dropped. Dropping it can unload the DLLs
+    /// that they belong to.
+    pub unsafe fn new(apartment: Apartment) -> Result<Self> {
         let mode = match apartment {
             Apartment::MultiThreaded => COINIT_MULTITHREADED,
             Apartment::SingleThreaded => COINIT_APARTMENTTHREADED,
@@ -69,15 +82,17 @@ impl Drop for ComRuntime {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows_sys::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use winerror_rs::codes;
 
     #[test]
     fn nests_and_rejects_a_different_apartment() {
         std::thread::spawn(|| {
-            let _outer = ComRuntime::new(Apartment::MultiThreaded).unwrap();
-            let _inner = ComRuntime::new(Apartment::MultiThreaded).unwrap();
-            let err = ComRuntime::new(Apartment::SingleThreaded).unwrap_err();
-            assert_eq!(err.code(), HResult(RPC_E_CHANGED_MODE));
+            // SAFETY: the thread has no COM objects.
+            let enter = |apartment| unsafe { ComRuntime::new(apartment) };
+            let _outer = enter(Apartment::MultiThreaded).unwrap();
+            let _inner = enter(Apartment::MultiThreaded).unwrap();
+            let err = enter(Apartment::SingleThreaded).unwrap_err();
+            assert_eq!(err.code(), codes::RPC_E_CHANGED_MODE);
         })
         .join()
         .unwrap();
