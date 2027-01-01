@@ -204,7 +204,8 @@ impl Drop for Privilege {
 ///
 /// The thread gets a copy of the process's token, in which they're enabled. So
 /// meanwhile it acts as the process does, even if it impersonated someone else
-/// before. Threads that `f` starts don't have the privileges.
+/// before, which it does again afterwards. Threads that `f` starts don't have
+/// the privileges.
 ///
 /// Fails with `ERROR_NOT_ALL_ASSIGNED`, without running `f`, if the process's
 /// token doesn't hold one of them, which usually means that the process isn't
@@ -221,10 +222,12 @@ impl Drop for Privilege {
 /// # Ok::<(), winerror_rs::Error>(())
 /// ```
 pub fn with_privileges<T>(names: &[&str], f: impl FnOnce() -> Result<T>) -> Result<T> {
-    let before = Token::current_thread(TOKEN_IMPERSONATE)?;
+    let _restore = RestoreThreadToken(Token::current_thread(TOKEN_IMPERSONATE)?);
+    // Whom the thread impersonates may not open the process's token.
+    // SAFETY: a null thread is this one, and a null token is none.
+    check(unsafe { SetThreadToken(core::ptr::null(), core::ptr::null_mut()) })?;
     // SAFETY: no pointers; it gives this thread an impersonation token.
     check(unsafe { ImpersonateSelf(SecurityImpersonation) })?;
-    let _restore = RestoreThreadToken(before);
     let token = Token::current_thread(TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY)?
         .ok_or(Error::new(codes::ERROR_NO_TOKEN))?;
     for name in names {
@@ -622,8 +625,8 @@ impl Acl<'_> {
 mod tests {
     use super::*;
     use windows_sys::Win32::Security::{
-        IsValidSecurityDescriptor, TOKEN_INFORMATION_CLASS, TOKEN_STATISTICS, TokenPrivileges,
-        TokenStatistics,
+        ImpersonateAnonymousToken, IsValidSecurityDescriptor, RevertToSelf,
+        TOKEN_INFORMATION_CLASS, TOKEN_STATISTICS, TokenPrivileges, TokenStatistics,
     };
 
     const SDDL: &str = "O:BAG:SYD:P(A;;GA;;;SY)(A;;GR;;;WD)";
@@ -850,6 +853,26 @@ mod tests {
         let error = with_privileges::<()>(&["SeNoSuchPrivilege"], || unreachable!()).unwrap_err();
         assert!(error.detail().unwrap().contains("SeNoSuchPrivilege"));
         assert_eq!(thread_token_id(), None);
+    }
+
+    #[test]
+    fn a_thread_that_impersonates_gets_privileges_too() {
+        // SAFETY: the handle is this thread's.
+        check(unsafe { ImpersonateAnonymousToken(GetCurrentThread()) }).unwrap();
+        let anonymous = thread_token_id();
+        // It may not open the process's token.
+        let error = Token::current_process().map(drop);
+        let value = with_privileges(&[], || {
+            assert_ne!(thread_token_id(), anonymous);
+            Token::current_process()
+        });
+        let after = thread_token_id();
+        // SAFETY: no pointers; the thread acts as the process again.
+        check(unsafe { RevertToSelf() }).unwrap();
+        assert_eq!(error.unwrap_err().code(), codes::ERROR_ACCESS_DENIED);
+        value.unwrap();
+        assert_ne!(anonymous, None);
+        assert_eq!(after, anonymous);
     }
 
     #[test]
