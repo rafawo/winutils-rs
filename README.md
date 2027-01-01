@@ -80,10 +80,10 @@ A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with safe
 - Replaced `CoTaskMemWString`, `LocalWString` and `LocalMemory` with `mem::CoTaskMem<T>` and `mem::LocalMem<T>`.
 - Replaced `WinEvent` with `sync::Event` and `Wait`; `pulse` is gone.
 - Replaced `WinLibrary` with `library::Library`, including `load_system` and a typed `symbol`.
-- Replaced `TemporaryPrivilege`, `enable_privilege` and `TokenInformation` with `security::Privilege` and `security::Token`.
-- Replaced `LocalSecurityDescriptor` and `LocalDAcl` with `security::SecurityDescriptor`, `AbsoluteSecurityDescriptor` and `Acl`.
+- Replaced `TemporaryPrivilege`, `enable_privilege` and `TokenInformation` with `security::Privilege` and `security::Token`. Guards for the same privilege can overlap: the last one puts it back.
+- Replaced `LocalSecurityDescriptor` and `LocalDAcl` with `security::SecurityDescriptor`, `AbsoluteSecurityDescriptor` and `Acl`. `SecurityDescriptor::from_bytes` refuses bytes whose offsets lead outside of them.
 - Replaced `ComLibraryRuntime` with `com::ComRuntime` and `Apartment`.
-- Every error is a `winerror_rs::Error`.
+- Every error is a `winerror_rs::Error`. Names and SDDL with a NUL in them are errors, since Windows would only see the part before it.
 - Removed `errorcodes` (`WinResultCode`, `WinResult`), `windefs`, `diskformat`, `CmNotification`, `create_file`, `PathCchCombine`, `hresult_message` and `lasterror_if*`.
 - Edition 2024, MSRV 1.85, licensed MIT OR Apache-2.0 (the manifest previously said MIT only). Builds on Linux, where the portable modules are available.
 

@@ -10,8 +10,10 @@
 
 use crate::handle::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle};
 use crate::mem::LocalMem;
-use crate::sys::check;
+use crate::sys::{check, wide_argument};
 use core::ffi::c_void;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+use windows_sys::Wdk::System::SystemServices::RtlValidRelativeSecurityDescriptor;
 use windows_sys::Win32::Foundation::{
     ERROR_BAD_LENGTH, ERROR_INSUFFICIENT_BUFFER, ERROR_NOT_ALL_ASSIGNED, GetLastError, LUID,
 };
@@ -21,11 +23,11 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     ACL, AdjustTokenPrivileges, DACL_SECURITY_INFORMATION, GROUP_SECURITY_INFORMATION,
-    GetSecurityDescriptorControl, GetSecurityDescriptorDacl, GetSecurityDescriptorLength,
-    GetTokenInformation, IsValidSecurityDescriptor, LABEL_SECURITY_INFORMATION,
-    LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, MakeAbsoluteSD, OWNER_SECURITY_INFORMATION,
-    SACL_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED, SE_SELF_RELATIVE, TOKEN_ADJUST_PRIVILEGES,
-    TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_QUERY, TokenElevation,
+    GetSecurityDescriptorDacl, GetSecurityDescriptorLength, GetTokenInformation,
+    LABEL_SECURITY_INFORMATION, LUID_AND_ATTRIBUTES, LookupPrivilegeValueW, MakeAbsoluteSD,
+    OWNER_SECURITY_INFORMATION, SACL_SECURITY_INFORMATION, SE_PRIVILEGE_ENABLED,
+    TOKEN_ADJUST_PRIVILEGES, TOKEN_ELEVATION, TOKEN_PRIVILEGES, TOKEN_PRIVILEGES_ATTRIBUTES,
+    TOKEN_QUERY, TokenElevation,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use winerror_rs::{Error, Result, codes};
@@ -34,8 +36,9 @@ use winerror_rs::{Error, Result, codes};
 // Tokens
 // ---------------------------------------------------------------------------
 
-/// The largest buffer [`Token::information`] will allocate.
-const MAX_TOKEN_INFORMATION: usize = 64 * 1024;
+/// The largest buffer [`Token::information`] will allocate. The groups of a
+/// token alone can take more than 64 KiB.
+const MAX_TOKEN_INFORMATION: usize = 1024 * 1024;
 
 /// An access token, closed on drop.
 #[derive(Debug)]
@@ -80,6 +83,10 @@ impl Token {
 
     /// Returns the raw `GetTokenInformation` bytes for an information class
     /// (a `TOKEN_INFORMATION_CLASS` value such as `TokenUser`, 1).
+    ///
+    /// The pointers in structures such as `TOKEN_USER` lead into the returned
+    /// buffer itself. They're wrong in a copy of it, and once it was made
+    /// longer or dropped.
     pub fn information(&self, class: i32) -> Result<Vec<u8>> {
         // Variable-size classes answer a short buffer with
         // ERROR_INSUFFICIENT_BUFFER; fixed-size ones answer any wrong length
@@ -133,8 +140,12 @@ impl AsHandle for Token {
 // Privileges
 // ---------------------------------------------------------------------------
 
-/// Enables a privilege on the current process's token until dropped, then
-/// puts it back the way it was.
+/// Keeps a privilege enabled on the current process's token until dropped,
+/// then puts it back the way it was.
+///
+/// The process has one state for each privilege, which all of its threads
+/// share. Guards for the same privilege can overlap: the last one that is
+/// dropped puts the privilege back.
 ///
 /// ```
 /// use winutils_rs::security::Privilege;
@@ -143,18 +154,11 @@ impl AsHandle for Token {
 /// let _guard = Privilege::enable("SeChangeNotifyPrivilege")?;
 /// # Ok::<(), winerror_rs::Error>(())
 /// ```
+#[derive(Debug)]
 pub struct Privilege {
+    name: String,
+    id: u64,
     token: Token,
-    previous: Option<TOKEN_PRIVILEGES>,
-}
-
-impl core::fmt::Debug for Privilege {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        f.debug_struct("Privilege")
-            .field("token", &self.token)
-            .field("restores_on_drop", &self.previous.is_some())
-            .finish()
-    }
 }
 
 impl Privilege {
@@ -165,63 +169,112 @@ impl Privilege {
     pub fn enable(name: &str) -> Result<Self> {
         let token = Token::current_process()?;
         let luid = lookup_privilege(name)?;
-        let new_state = TOKEN_PRIVILEGES {
-            PrivilegeCount: 1,
-            Privileges: [LUID_AND_ATTRIBUTES {
-                Luid: luid,
-                Attributes: SE_PRIVILEGE_ENABLED,
-            }],
-        };
-        // SAFETY: TOKEN_PRIVILEGES is plain data; all zeros is valid.
-        let mut previous: TOKEN_PRIVILEGES = unsafe { core::mem::zeroed() };
-        let mut returned = 0u32;
-        // SAFETY: both structures are valid for one entry, and the buffer
-        // length matches `previous`.
-        check(unsafe {
-            AdjustTokenPrivileges(
-                token.raw(),
-                0,
-                &new_state,
-                size_of::<TOKEN_PRIVILEGES>() as u32,
-                &mut previous,
-                &mut returned,
-            )
-        })?;
-        // AdjustTokenPrivileges succeeds even when it couldn't assign the
-        // privilege; the last error says so.
-        // SAFETY: plain thread-local state.
-        if unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
-            return Err(
-                Error::from_win32(ERROR_NOT_ALL_ASSIGNED).set_detail(format!("enabling {name}"))
-            );
+        let id = privilege_id(luid);
+        let mut held = held();
+        let previous = adjust_privilege(&token, luid, SE_PRIVILEGE_ENABLED)
+            .map_err(|e| e.set_detail(format!("enabling {name}")))?;
+        match held.iter_mut().find(|held| held.id == id) {
+            Some(held) => {
+                held.guards += 1;
+                held.previous = held.previous.or(previous);
+            }
+            None => held.push(Held {
+                id,
+                guards: 1,
+                previous,
+            }),
         }
-        // A count of zero means the privilege was already enabled, so there
-        // is nothing to restore.
-        let previous = (previous.PrivilegeCount != 0).then_some(previous);
-        Ok(Privilege { token, previous })
+        Ok(Privilege {
+            name: name.to_owned(),
+            id,
+            token,
+        })
+    }
+
+    /// The privilege's name, as [`Privilege::enable`] was given it.
+    pub fn name(&self) -> &str {
+        &self.name
     }
 }
 
 impl Drop for Privilege {
     fn drop(&mut self) {
-        if let Some(previous) = &self.previous {
-            // SAFETY: restores the state AdjustTokenPrivileges reported.
-            let _ = check(unsafe {
-                AdjustTokenPrivileges(
-                    self.token.raw(),
-                    0,
-                    previous,
-                    0,
-                    core::ptr::null_mut(),
-                    core::ptr::null_mut(),
-                )
-            });
+        let mut held = held();
+        let Some(index) = held.iter().position(|held| held.id == self.id) else {
+            return;
+        };
+        held[index].guards -= 1;
+        if held[index].guards > 0 {
+            return;
+        }
+        if let Some(previous) = held.swap_remove(index).previous {
+            let _ = adjust_privilege(&self.token, previous.Luid, previous.Attributes);
         }
     }
 }
 
+/// A privilege that at least one [`Privilege`] keeps enabled.
+struct Held {
+    id: u64,
+    guards: usize,
+    /// What the privilege was before, if the guards changed it.
+    previous: Option<LUID_AND_ATTRIBUTES>,
+}
+
+/// The privileges that guards keep enabled now, locked: the lock is held while
+/// the token changes too, so that this list and the token always agree.
+fn held() -> MutexGuard<'static, Vec<Held>> {
+    static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+    HELD.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sets a privilege of `token`, and returns what it was before if that was
+/// something else.
+fn adjust_privilege(
+    token: &Token,
+    luid: LUID,
+    attributes: TOKEN_PRIVILEGES_ATTRIBUTES,
+) -> Result<Option<LUID_AND_ATTRIBUTES>> {
+    let new_state = TOKEN_PRIVILEGES {
+        PrivilegeCount: 1,
+        Privileges: [LUID_AND_ATTRIBUTES {
+            Luid: luid,
+            Attributes: attributes,
+        }],
+    };
+    // SAFETY: TOKEN_PRIVILEGES is plain data; all zeros is valid.
+    let mut previous: TOKEN_PRIVILEGES = unsafe { core::mem::zeroed() };
+    let mut returned = 0u32;
+    // SAFETY: both structures are valid for one entry, and the buffer length
+    // matches `previous`.
+    check(unsafe {
+        AdjustTokenPrivileges(
+            token.raw(),
+            0,
+            &new_state,
+            size_of::<TOKEN_PRIVILEGES>() as u32,
+            &mut previous,
+            &mut returned,
+        )
+    })?;
+    // AdjustTokenPrivileges succeeds even when it couldn't assign the
+    // privilege; the last error says so.
+    // SAFETY: plain thread-local state.
+    if unsafe { GetLastError() } == ERROR_NOT_ALL_ASSIGNED {
+        return Err(Error::from_win32(ERROR_NOT_ALL_ASSIGNED));
+    }
+    // It lists only the privileges that it changed.
+    Ok((previous.PrivilegeCount != 0).then_some(previous.Privileges[0]))
+}
+
+/// A privilege's LUID as one number. Names wouldn't do to tell privileges
+/// apart, because Windows ignores their case.
+fn privilege_id(luid: LUID) -> u64 {
+    u64::from(luid.HighPart as u32) << 32 | u64::from(luid.LowPart)
+}
+
 fn lookup_privilege(name: &str) -> Result<LUID> {
-    let wide = crate::wide::to_wide(name);
+    let wide = wide_argument(name)?;
     let mut luid = LUID {
         LowPart: 0,
         HighPart: 0,
@@ -259,7 +312,7 @@ unsafe impl Sync for SecurityDescriptor {}
 impl SecurityDescriptor {
     /// Parses a descriptor in Security Descriptor Definition Language.
     pub fn from_sddl(sddl: &str) -> Result<Self> {
-        let wide = crate::wide::to_wide(sddl);
+        let wide = wide_argument(sddl)?;
         let mut mem = LocalMem::<c_void>::null();
         let mut len = 0u32;
         // SAFETY: `wide` is NUL-terminated; the function writes a LocalAlloc'd
@@ -277,7 +330,7 @@ impl SecurityDescriptor {
     }
 
     /// Copies a self-relative descriptor from raw bytes, checking that it is
-    /// valid.
+    /// valid and that all of its parts are inside the bytes.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self> {
         // Round-trip through SDDL would lose nothing, but copying keeps the
         // exact bytes, so copy into a LocalAlloc'd buffer instead.
@@ -295,9 +348,13 @@ impl SecurityDescriptor {
             mem: unsafe { LocalMem::from_raw(raw) },
             len,
         };
-        // SAFETY: the buffer is readable; the call only validates it.
-        if unsafe { IsValidSecurityDescriptor(sd.as_ptr()) } == 0
-            || sd.control()? & SE_SELF_RELATIVE == 0
+        // IsValidSecurityDescriptor wouldn't do: it follows the offsets in the
+        // descriptor without knowing where the buffer ends.
+        // SAFETY: the buffer is readable for `len` bytes, and the call stays
+        // inside of them.
+        if unsafe { RtlValidRelativeSecurityDescriptor(sd.as_ptr(), len, 0) } == 0
+            // Parts that overlap would make functions that copy a descriptor
+            // read past the end: they add up the lengths of the parts.
             // SAFETY: valid descriptor (checked just above).
             || unsafe { GetSecurityDescriptorLength(sd.as_ptr()) } > len
         {
@@ -343,13 +400,6 @@ impl SecurityDescriptor {
     /// It stays valid while `self` lives.
     pub fn as_ptr(&self) -> *mut c_void {
         self.mem.as_ptr()
-    }
-
-    /// Returns `true` if the descriptor is in absolute form. Descriptors this
-    /// type owns are always self-relative, so this is `false`; see
-    /// [`SecurityDescriptor::to_absolute`].
-    pub fn is_absolute(&self) -> Result<bool> {
-        Ok(self.control()? & SE_SELF_RELATIVE == 0)
     }
 
     /// The discretionary ACL, if the descriptor has one. `None` means no DACL,
@@ -416,14 +466,6 @@ impl SecurityDescriptor {
             )
         })?;
         Ok(out)
-    }
-
-    fn control(&self) -> Result<u16> {
-        let mut control = 0u16;
-        let mut revision = 0u32;
-        // SAFETY: valid descriptor; the outputs are plain locals.
-        check(unsafe { GetSecurityDescriptorControl(self.as_ptr(), &mut control, &mut revision) })?;
-        Ok(control)
     }
 }
 
@@ -496,6 +538,7 @@ impl Acl<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::{IsValidSecurityDescriptor, TokenPrivileges};
 
     const SDDL: &str = "O:BAG:SYD:P(A;;GA;;;SY)(A;;GR;;;WD)";
 
@@ -503,7 +546,6 @@ mod tests {
     fn sddl_round_trips() {
         let sd = SecurityDescriptor::from_sddl(SDDL).unwrap();
         assert_eq!(sd.to_sddl().unwrap(), SDDL);
-        assert!(!sd.is_absolute().unwrap());
         let dacl = sd.dacl().unwrap().unwrap();
         assert_eq!(dacl.ace_count(), 2);
         assert!(dacl.size() > 8);
@@ -535,7 +577,26 @@ mod tests {
         let copy = SecurityDescriptor::from_bytes(sd.as_bytes()).unwrap();
         assert_eq!(copy.as_bytes(), sd.as_bytes());
         assert_eq!(sd.clone().to_sddl().unwrap(), SDDL);
+        assert!(SecurityDescriptor::from_bytes(&[]).is_err());
         assert!(SecurityDescriptor::from_bytes(&[0u8; 4]).is_err());
+    }
+
+    #[test]
+    fn parts_outside_the_bytes_are_refused() {
+        let sd = SecurityDescriptor::from_sddl(SDDL).unwrap();
+        let bytes = sd.as_bytes();
+        assert!(SecurityDescriptor::from_bytes(&bytes[..bytes.len() - 4]).is_err());
+        // Where the offsets of the owner, the group and the DACL are.
+        for field in [4, 8, 16] {
+            for offset in [bytes.len() as u32, 0x0100_0000, 0xFFFF_FFFC] {
+                let mut bytes = bytes.to_vec();
+                bytes[field..field + 4].copy_from_slice(&offset.to_le_bytes());
+                assert!(
+                    SecurityDescriptor::from_bytes(&bytes).is_err(),
+                    "field {field}, offset {offset:#x}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -549,9 +610,48 @@ mod tests {
     #[test]
     fn change_notify_privilege_is_always_available() {
         let guard = Privilege::enable("SeChangeNotifyPrivilege").unwrap();
+        assert_eq!(guard.name(), "SeChangeNotifyPrivilege");
         drop(guard);
         let err = Privilege::enable("SeNoSuchPrivilege").unwrap_err();
         assert!(err.detail().unwrap().contains("SeNoSuchPrivilege"));
+    }
+
+    /// Whether the process's token has the privilege enabled now.
+    fn is_enabled(name: &str) -> bool {
+        let luid = lookup_privilege(name).unwrap();
+        let bytes = Token::current_process()
+            .unwrap()
+            .information(TokenPrivileges)
+            .unwrap();
+        // A count, then a LUID and the attributes for each privilege.
+        let number = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap());
+        (0..number(0) as usize)
+            .map(|index| 4 + index * 12)
+            .find(|&at| (number(at), number(at + 4)) == (luid.LowPart, luid.HighPart as u32))
+            .is_some_and(|at| number(at + 8) & SE_PRIVILEGE_ENABLED != 0)
+    }
+
+    #[test]
+    fn the_last_of_overlapping_guards_puts_a_privilege_back() {
+        // Every user's token holds this one, and no other test uses it.
+        const NAME: &str = "SeIncreaseWorkingSetPrivilege";
+        let token = Token::current_process().unwrap();
+        adjust_privilege(&token, lookup_privilege(NAME).unwrap(), 0).unwrap();
+        assert!(!is_enabled(NAME));
+
+        let first = Privilege::enable(NAME).unwrap();
+        let second = Privilege::enable(&NAME.to_lowercase()).unwrap();
+        assert!(is_enabled(NAME));
+        drop(first);
+        assert!(is_enabled(NAME), "the second guard still needs it");
+        drop(second);
+        assert!(!is_enabled(NAME));
+
+        // A privilege that was on before stays on.
+        let luid = lookup_privilege(NAME).unwrap();
+        adjust_privilege(&token, luid, SE_PRIVILEGE_ENABLED).unwrap();
+        drop(Privilege::enable(NAME).unwrap());
+        assert!(is_enabled(NAME));
     }
 
     #[test]
