@@ -9,9 +9,10 @@
 //! Memory that Win32 allocates for the caller and that frees itself.
 //!
 //! Many functions return a buffer the caller must release with `LocalFree`
-//! (for example `FormatMessageW` and the SDDL conversions) or with
-//! `CoTaskMemFree` (most COM-style and HCS functions). [`LocalMem`] and
-//! [`CoTaskMem`] own such a pointer and free it on drop.
+//! (for example `FormatMessageW`, the SDDL conversions and the Host Compute
+//! Service) or with `CoTaskMemFree` (most COM-style functions, and the Host
+//! Compute Network). [`LocalMem`] and [`CoTaskMem`] own such a pointer and free
+//! it on drop.
 //!
 //! ```no_run
 //! use winutils_rs::mem::CoTaskMem;

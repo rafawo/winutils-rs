@@ -20,8 +20,8 @@
 /// Encodes `text` as UTF-16 with a trailing NUL.
 ///
 /// A NUL inside `text` is kept. A function that takes only a pointer ends the
-/// string there, so check texts that come from elsewhere, such as names and
-/// paths, before you pass them on.
+/// string there, so use `argument` for names, paths and other texts that come
+/// from elsewhere.
 pub fn to_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(core::iter::once(0)).collect()
 }
@@ -74,6 +74,36 @@ pub fn os_to_wide(text: &std::ffi::OsStr) -> Vec<u16> {
     text.encode_wide().chain(core::iter::once(0)).collect()
 }
 
+/// Encodes a text or a path for a function that takes a pointer to it: as
+/// UTF-16 with a trailing NUL.
+///
+/// Such a function only sees what comes before the first NUL. A text with one
+/// inside fails with `E_INVALIDARG`, because Windows would use another name
+/// than the caller did.
+///
+/// ```
+/// use std::path::Path;
+/// use winutils_rs::{codes, wide};
+///
+/// assert_eq!(wide::argument("web")?, wide::to_wide("web"));
+/// assert!(wide::argument(Path::new(r"C:\layers")).is_ok());
+/// let error = wide::argument("web\0x").unwrap_err();
+/// assert_eq!(error.code(), codes::E_INVALIDARG);
+/// # Ok::<(), winutils_rs::Error>(())
+/// ```
+#[cfg(windows)]
+pub fn argument(text: impl AsRef<std::ffi::OsStr>) -> winerror_rs::Result<Vec<u16>> {
+    let text = text.as_ref();
+    let wide = os_to_wide(text);
+    if wide[..wide.len() - 1].contains(&0) {
+        return Err(winerror_rs::Error::with_detail(
+            winerror_rs::codes::E_INVALIDARG,
+            format!("{text:?} contains a NUL"),
+        ));
+    }
+    Ok(wide)
+}
+
 /// Decodes UTF-16 up to the first NUL into an OS string, keeping unpaired
 /// surrogates intact.
 #[cfg(windows)]
@@ -101,6 +131,20 @@ mod tests {
         assert_eq!(from_wide_lossy(&[b'a' as u16, 0, b'b' as u16]), "a");
         assert_eq!(from_wide_lossy(&[b'a' as u16, b'b' as u16]), "ab");
         assert_eq!(from_wide_lossy(&[]), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn arguments_with_a_nul_are_refused() {
+        assert_eq!(argument("ab").unwrap(), [97, 98, 0]);
+        assert_eq!(argument("").unwrap(), [0]);
+        let unpaired = os_from_wide(&[0xD800, 97]);
+        assert_eq!(argument(&unpaired).unwrap(), [0xD800, 97, 0]);
+        for text in ["a\0b", "\0", "a\0"] {
+            let error = argument(text).unwrap_err();
+            assert_eq!(error.code(), winerror_rs::codes::E_INVALIDARG);
+            assert!(error.detail().unwrap().contains("NUL"), "{error:#}");
+        }
     }
 
     #[test]

@@ -10,18 +10,20 @@ It is the shared base of [hcs-rs](https://github.com/rafawo/hcs-rs) and [virtdis
 
 ```rust
 use std::time::Duration;
-use winutils_rs::{guid::Guid, security::{Privilege, SecurityDescriptor}, sync::{Event, Wait}};
+use winutils_rs::{guid::Guid, security, security::SecurityDescriptor, sync::{Event, Wait}};
 
 let id: Guid = "6F8B7E3A-0C1D-4B2A-9E5F-3A2B1C0D9E8F".parse()?;
 println!("{id}");                                    // 6f8b7e3a-0c1d-4b2a-9e5f-3a2b1c0d9e8f
 
-let _volume = Privilege::enable("SeManageVolumePrivilege")?; // restored on drop
+// Only this thread has the privilege, and only until the closure returns.
+let size = security::with_privileges(&["SeBackupPrivilege"], || {
+    Ok(std::fs::metadata(r"C:\Windows\System32\config\SAM")?.len())
+})?;
 
+// Administrators and the system may use the event.
 let sd = SecurityDescriptor::from_sddl("D:P(A;;GA;;;SY)(A;;GA;;;BA)")?;
-assert_eq!(sd.dacl()?.unwrap().ace_count(), 2);
-
-let done = Event::new(true, false)?;
-if done.wait(Some(Duration::from_secs(5)))? == Wait::TimedOut { /* ... */ }
+let (ready, _) = Event::new_named("example-ready", true, false, Some(&sd))?;
+if ready.wait(Some(Duration::from_secs(5)))? == Wait::TimedOut { /* ... */ }
 ```
 
 ## Modules
@@ -34,14 +36,14 @@ if done.wait(Some(Duration::from_secs(5)))? == Wait::TimedOut { /* ... */ }
 | `mem` | `LocalMem<T>` and `CoTaskMem<T>`, freed on drop | Windows |
 | `sync` | `Event` and `Wait` | Windows |
 | `library` | `Library`: load a DLL and look up typed exports | Windows |
-| `security` | `Token`, `Privilege`, `SecurityDescriptor`, `Acl` | Windows |
+| `security` | `with_privileges`, `Privilege`, `Token`, `SecurityDescriptor`, `Dacl` | Windows |
 | `com` | `ComRuntime`: COM initialized for a scope | Windows |
 
 ## Design
 
 - **Errors keep their code.** Every fallible call returns [`winerror_rs::Result`](https://docs.rs/winerror-rs), which carries the exact `HRESULT` or Win32 error plus optional detail, and implements `std::error::Error`.
 - **Ownership instead of cleanup calls.** Handles, allocations, privileges and COM initialization undo themselves on drop.
-- **No `windows-sys` types in the API.** windows-sys is used privately, so its releases never force a breaking release here. Raw pointers appear only where sibling crates pass them on to other Win32 calls (`as_ptr`, `from_raw`).
+- **No `windows-sys` types in the API**, which CI checks. windows-sys is used privately, so its releases never force a breaking release here. Raw pointers appear only where sibling crates pass them on to other Win32 calls (`as_ptr`, `from_raw`).
 - **Portable where it can be.** `guid` and `wide` build and test on every platform, so code that only needs a GUID (such as JSON schema types) can run its tests on Linux.
 
 ## Features
@@ -58,13 +60,19 @@ if done.wait(Some(Duration::from_secs(5)))? == Wait::TimedOut { /* ... */ }
 | `utilities::create_file(...)` | `std::fs::OpenOptions` with `std::os::windows::fs::OpenOptionsExt` |
 | `utilities::create_guid()`, `parse_guid(s)`, `guid_are_equal(a, b)` | `Guid::new()`, `s.parse::<Guid>()`, `a == b` |
 | `WinEvent::create(manual, initial, None, None)` | `Event::new(manual, initial)` |
-| `WinLibrary::load(name, 0)`, `proc_address(name)` | `Library::load(name)`, `unsafe { lib.symbol::<F>(name) }` |
-| `TemporaryPrivilege::new(name)` | `Privilege::enable(name)` |
+| `WinEvent::create(manual, initial, name, attributes)` | `Event::new_named(name, manual, initial, descriptor)`, which also says whether the event is new |
+| `WinEvent::open(name, access, inherit)` | `Event::open(name)`, with the access that waiting, setting and resetting need |
+| `WinLibrary::load(name, 0)`, `proc_address(name)` | `unsafe { Library::load(name) }`, `unsafe { lib.symbol::<F>(name) }` |
+| `WinLibrary::load(name, LOAD_LIBRARY_SEARCH_SYSTEM32)` | `Library::load_system(name)` |
+| `TemporaryPrivilege::new(name)` | `with_privileges(&[name], \|\| ..)` for the current thread, as before, or `Privilege::enable(name)` for the whole process |
+| `TokenInformation::new(class, token)` | `Token::is_elevated()` for the elevation |
 | `CoTaskMemWString`, `LocalWString`, `LocalMemory` | `CoTaskMem<u16>`, `LocalMem<u16>`, `LocalMem<T>` |
-| `LocalSecurityDescriptor`, `LocalDAcl` | `SecurityDescriptor`, `Acl` |
-| `ComLibraryRuntime::new(flags)` | `ComRuntime::new(Apartment::MultiThreaded)` |
+| `LocalSecurityDescriptor`, `LocalDAcl` | `SecurityDescriptor`, `Dacl`, `Acl` |
+| `ComLibraryRuntime::new(flags)` | `unsafe { ComRuntime::new(Apartment::MultiThreaded) }` |
 | `hresult_message(hr)` | `winerror_rs::HResult(hr).message()` |
 | `diskformat`, `CmNotification` | moved into virtdisk-rs, their only user |
+
+For these, call `windows-sys` yourself: other flags of `LoadLibraryExW` and `CoInitializeEx`, `CoInitializeSecurity` (`setup_security`, for which `SecurityDescriptor::to_absolute` is useful), `SetEntriesInAclW` (`add_user_dacl`), `LocalAlloc` (`LocalMemory::new`), `PulseEvent`, and `GetTokenInformation` for other classes, other tokens included (`Token` has the handle).
 
 ## Changelog
 
@@ -75,14 +83,15 @@ The same entries are kept in [CHANGELOG.md](CHANGELOG.md).
 A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with safe, owned types. Breaking: see [Migrating from 0.2](#migrating-from-02).
 
 - Added `guid::Guid` (portable): parses with or without braces, displays lowercase, `from_u128`/`to_u128`, `NIL`, `Guid::new()` on Windows, and optional `serde` support.
-- Added `wide` (portable): `to_wide`, `from_wide_lossy`, `wide_slice`, `from_wide_ptr_lossy`, plus `os_to_wide` and `os_from_wide` on Windows.
+- Added `wide` (portable): `to_wide`, `from_wide_lossy`, `wide_slice`, `from_wide_ptr_lossy`, plus `os_to_wide`, `os_from_wide` and `argument`, which refuses texts that Windows would cut off, on Windows.
 - Added `handle::from_raw_checked`; handles are the standard library's `OwnedHandle`.
 - Replaced `CoTaskMemWString`, `LocalWString` and `LocalMemory` with `mem::CoTaskMem<T>` and `mem::LocalMem<T>`.
-- Replaced `WinEvent` with `sync::Event` and `Wait`; `pulse` is gone.
+- Replaced `WinEvent` with `sync::Event` and `Wait`; `pulse` is gone. `new_named` says whether the event is new.
 - Replaced `WinLibrary` with `library::Library`, including `load_system` and a typed `symbol`.
-- Replaced `TemporaryPrivilege`, `enable_privilege` and `TokenInformation` with `security::Privilege` and `security::Token`. Guards for the same privilege can overlap: the last one puts it back.
-- Replaced `LocalSecurityDescriptor` and `LocalDAcl` with `security::SecurityDescriptor`, `AbsoluteSecurityDescriptor` and `Acl`. `SecurityDescriptor::from_bytes` refuses bytes whose offsets lead outside of them.
-- Replaced `ComLibraryRuntime` with `com::ComRuntime` and `Apartment`.
+- Replaced `TemporaryPrivilege` with `security::with_privileges`, which gives privileges to the current thread while a closure runs, and `enable_privilege` with `security::Privilege`, a guard for the whole process. Guards for the same privilege can overlap: the last one puts it back.
+- Replaced `TokenInformation` with `security::Token`.
+- Replaced `LocalSecurityDescriptor` and `LocalDAcl` with `security::SecurityDescriptor`, `AbsoluteSecurityDescriptor`, `Dacl` and `Acl`. `SecurityDescriptor::from_bytes` refuses bytes whose offsets lead outside of them.
+- Replaced `ComLibraryRuntime` with `com::ComRuntime` and `Apartment`. Starting it is unsafe, because COM objects must be released before it ends.
 - Every error is a `winerror_rs::Error`. Names and SDDL with a NUL in them are errors, since Windows would only see the part before it.
 - Removed `errorcodes` (`WinResultCode`, `WinResult`), `windefs`, `diskformat`, `CmNotification`, `create_file`, `PathCchCombine`, `hresult_message` and `lasterror_if*`.
 - Edition 2024, MSRV 1.85, licensed MIT OR Apache-2.0 (the manifest previously said MIT only). Builds on Linux, where the portable modules are available.

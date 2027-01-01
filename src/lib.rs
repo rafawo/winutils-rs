@@ -51,4 +51,4 @@ pub mod sync;
 #[cfg(windows)]
 mod sys;
 
-pub use winerror_rs::{Error, HResult, Result};
+pub use winerror_rs::{Error, HResult, Result, codes};
