@@ -55,9 +55,11 @@ pub fn create_file(
         None => std::ptr::null_mut(),
     };
 
+    let path = widestring::WideCString::from_str(path).unwrap();
+
     unsafe {
         let handle = winapi::um::fileapi::CreateFileW(
-            widestring::WideCString::from_str(path).unwrap().as_ptr(),
+            path.as_ptr(),
             access_mask,
             share_mode,
             security_descriptor_ptr,
@@ -66,9 +68,12 @@ pub fn create_file(
             template_file_handle,
         );
 
+        // A failure isn't a null pointer here, but INVALID_HANDLE_VALUE.
         match handle {
-            handle if handle != std::ptr::null_mut() => Ok(handle),
-            _handle => Err(WinResultCode::ErrorFileNotFound),
+            handle if handle != winapi::um::handleapi::INVALID_HANDLE_VALUE => Ok(handle),
+            _ => Err(error_code_to_winresult_code(
+                winapi::um::errhandlingapi::GetLastError(),
+            )),
         }
     }
 }
@@ -180,10 +185,10 @@ impl WinEvent {
         manual_reset: bool,
         initial_state: bool,
         name: Option<&str>,
-        event_attributes: Option<winapi::um::minwinbase::SECURITY_ATTRIBUTES>,
+        mut event_attributes: Option<winapi::um::minwinbase::SECURITY_ATTRIBUTES>,
     ) -> WinResult<WinEvent> {
-        let event_attributes_ptr = match event_attributes {
-            Some(mut event_attributes) => &mut event_attributes,
+        let event_attributes_ptr = match event_attributes.as_mut() {
+            Some(event_attributes) => event_attributes as *mut _,
             None => std::ptr::null_mut(),
         };
 
@@ -451,7 +456,7 @@ pub struct TemporaryPrivilege {
 
 impl std::ops::Drop for TemporaryPrivilege {
     fn drop(&mut self) {
-        if self.had_privilege_already {
+        if !self.had_privilege_already {
             if enable_privilege(self.token_handle, &self.privilege, false).is_err() {
                 panic!("It's not safe to leave privileges enabled on failure.");
             }
@@ -936,7 +941,7 @@ impl LocalSecurityDescriptor {
             )
         })?;
 
-        if present == winapi::shared::minwindef::FALSE {
+        if present == winapi::shared::minwindef::FALSE || pdacl == std::ptr::null_mut() {
             Ok(None)
         } else {
             unsafe {
