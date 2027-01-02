@@ -23,7 +23,11 @@ A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with safe
 
 ## 0.2.3 - Unreleased
 
-- Deprecated `errorcodes` (`WinResultCode`, `WinResult`, `error_code_to_winresult_code`, `winresult_code_to_error_code`) and `windefs`. winutils-rs 0.3 removes them in favor of [winerror-rs](https://crates.io/crates/winerror-rs) and your own [windows-sys](https://crates.io/crates/windows-sys) imports; its README has a migration guide. Nothing else changes.
+- Deprecated `errorcodes` (`WinResultCode`, `WinResult`, `error_code_to_winresult_code`, `winresult_code_to_error_code`) and `windefs`. winutils-rs 0.3 removes them in favor of [winerror-rs](https://crates.io/crates/winerror-rs) and your own [windows-sys](https://crates.io/crates/windows-sys) imports; its README has a migration guide.
+- Fixed `create_file`, which returned an invalid handle instead of an error if a file can't be opened
+- Fixed `TemporaryPrivilege`, which left a privilege turned on in a thread that has a token of its own, or turned it off if it was on before
+- Fixed `WinEvent::create`, which passed a pointer to attributes that were gone already, and failed in release builds
+- Fixed `LocalSecurityDescriptor::get_dacl`, which read through a null pointer if a descriptor lets everybody in with a null DACL. It returns `None` now
 
 ## 0.2.2 - Apr 18, 2020
 
