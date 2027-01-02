@@ -212,6 +212,11 @@ impl Drop for Privilege {
 /// token doesn't hold one of them, which usually means that the process isn't
 /// elevated.
 ///
+/// # Panics
+///
+/// If the thread can't get its own token back: it must not go on with rights that
+/// its caller doesn't expect.
+///
 /// ```
 /// use winutils_rs::security::with_privileges;
 ///
