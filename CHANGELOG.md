@@ -21,6 +21,10 @@ A rewrite on [windows-sys](https://crates.io/crates/windows-sys) 0.101 with safe
 - Removed `errorcodes` (`WinResultCode`, `WinResult`), `windefs`, `diskformat`, `CmNotification`, `create_file`, `PathCchCombine`, `hresult_message` and `lasterror_if*`.
 - Edition 2024, MSRV 1.85, licensed MIT OR Apache-2.0 (the manifest previously said MIT only). Builds on Linux, where the portable modules are available.
 
+## 0.2.3 - Unreleased
+
+- Deprecated `errorcodes` (`WinResultCode`, `WinResult`, `error_code_to_winresult_code`, `winresult_code_to_error_code`) and `windefs`. winutils-rs 0.3 removes them in favor of [winerror-rs](https://crates.io/crates/winerror-rs) and your own [windows-sys](https://crates.io/crates/windows-sys) imports; its README has a migration guide. Nothing else changes.
+
 ## 0.2.2 - Apr 18, 2020
 
 - Added `LocalMemory`
